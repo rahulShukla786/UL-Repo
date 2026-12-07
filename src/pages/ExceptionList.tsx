@@ -17,6 +17,56 @@ const MONTHS = [
 ];
 const YEARS = ["2026", "2025", "2024", "2023", "2022", "2021", "2020"];
 
+// Exception tab shows the SAME records as the Journal Entry list, but in a
+// separate (static) exception state: status Failed + a static failure reason.
+// The Journal Entry list itself is not changed.
+type ExceptionRecord = JournalEntry & { failureReason: string };
+
+const STATIC_FAILURE_REASONS: Record<string, string[]> = {
+  Logistics: ["Validation Failed: Final Plant Not Found"],
+  Warehouse: ["Validation Failed: Invoice Not Assigned to a Week"],
+};
+const DEFAULT_FAILURE_REASONS = ["Validation Failed"];
+
+const getStaticFailureReason = (je: JournalEntry, idx: number): string => {
+  const reasons = STATIC_FAILURE_REASONS[je.lob as string] ?? DEFAULT_FAILURE_REASONS;
+  return reasons[idx % reasons.length];
+};
+
+// Shown only when the Journal Entry list is empty, so the tab is never blank
+const STATIC_FALLBACK_ENTRIES: JournalEntry[] = [
+  {
+    id: "J026DMG107",
+    name: "DTP SCF Pallets Accrual",
+    jeCategory: "Standard",
+    country: "India",
+    jeType: "Accrual",
+    lob: "Logistics",
+    processDate: "2026-11-25",
+    status: "failed",
+    sop: "DTP SCF Pallets Accrual",
+    executionStarted: "2026-11-25 09:00",
+    progress: 0,
+    stages: [],
+    aiProcessingLog: [],
+  },
+  {
+    id: "J166CNJ803",
+    name: "EU Deliver WH Accruals",
+    jeCategory: "Standard",
+    country: "India",
+    jeType: "Accrual",
+    lob: "Warehouse",
+    processDate: "2026-11-25",
+    status: "failed",
+    sop: "EU Deliver WH Accruals",
+    executionStarted: "2026-11-25 09:00",
+    progress: 0,
+    stages: [],
+    aiProcessingLog: [],
+  },
+] as JournalEntry[];
+
 interface FilterSelectProps {
   label: string;
   options: string[];
@@ -129,8 +179,16 @@ export const ExceptionList: React.FC = () => {
   const [lob, setLob] = useState("All");
   const [month, setMonth] = useState("All");
 
-  // Derive filter options from failed entries
-  const baseData = useMemo(() => journalEntries.filter((je) => je.status === "failed"), [journalEntries]);
+  // Same records as the Journal Entry list, shown in a separate exception state
+  const journalIds = useMemo(() => new Set(journalEntries.map((je) => je.id)), [journalEntries]);
+  const baseData = useMemo<ExceptionRecord[]>(() => {
+    const source = journalEntries.length > 0 ? journalEntries : STATIC_FALLBACK_ENTRIES;
+    return source.map((je, idx) => ({
+      ...je,
+      status: "failed" as JEStatus,
+      failureReason: getStaticFailureReason(je, idx),
+    }));
+  }, [journalEntries]);
   const filterOptions = useMemo(() => {
     const categories = ["All", ...Array.from(new Set(baseData.map((je) => je.jeCategory).filter(Boolean)))];
     const types = ["All", ...Array.from(new Set(baseData.map((je) => je.jeType).filter(Boolean)))];
@@ -170,7 +228,7 @@ export const ExceptionList: React.FC = () => {
     return data;
   }, [search, jeCategory, jeType, lob, month, baseData]);
 
-  const columns: ColumnDef<JournalEntry>[] = [
+  const columns: ColumnDef<ExceptionRecord>[] = [
     {
       header: "JOURNAL ID",
       accessorKey: "id",
@@ -212,20 +270,11 @@ export const ExceptionList: React.FC = () => {
     {
       header: "FAILURE REASON",
       id: "failureReason",
-      cell: ({ row }) => {
-        const stages = row.original.stages;
-        const failedStage = stages.find((s) => s.status === "failed");
-        const reason =
-          failedStage?.validationChecks?.find((vc) => vc.status === "failed")
-            ?.title ??
-          failedStage?.exceptionTitle ??
-          "Validation Failed";
-        return (
-          <span className="text-[12px] text-failed font-medium">
-            {reason}
-          </span>
-        );
-      },
+      cell: ({ row }) => (
+        <span className="text-[12px] text-failed font-medium">
+          {row.original.failureReason}
+        </span>
+      ),
       meta: { cellClassName: "pr-4" },
     },
     {
@@ -320,11 +369,16 @@ export const ExceptionList: React.FC = () => {
 
       <div>
         <div className="mt-4">
-          <DataTable<JournalEntry>
+          <DataTable<ExceptionRecord>
             columns={columns}
             data={filtered}
             rowKey={(je) => je.id}
-            onRowClick={(je) => navigate(`/journal-entry/${je.id}`, { state: { from: '/exception' } })}
+            onRowClick={(je) => {
+              // Static fallback rows have no detail page
+              if (journalIds.has(je.id)) navigate(`/journal-entry/${je.id}`, {
+                  state: { from: '/exception', failureReason: je.failureReason },
+                });
+            }}
             rowClassName="h-[80px]"
             className="mt-4"
             headerComponents={headerComponents}

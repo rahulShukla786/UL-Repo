@@ -3,6 +3,7 @@ import { NavLink, useLocation } from "react-router-dom";
 import {
   FileText,
   BookOpen,
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
@@ -18,7 +19,8 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   // Dashboard hidden from navigation (page kept; /dashboard redirects to Journal Entry)
   { label: "Journal Entry", icon: FileText, to: "/journal-entry" },
-  // Work List and Exception tabs hidden from navigation
+  // Work List tab hidden from navigation
+  { label: "Exception", icon: AlertTriangle, to: "/exception" },
   { label: "SOP Terminal", icon: BookOpen, to: "/sop-terminal" },
 ];
 

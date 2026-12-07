@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Download, FileInput, FileOutput, ListChecks, Loader2, Search } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, FileInput, FileOutput, ListChecks, Loader2, Search, XCircle } from "lucide-react";
 import type { StageData, SourcePreviewTable } from "../../types";
 import { DocumentPreview } from "./DocumentPreview";
 import { EmailDetails } from "./stages/EmailDetails";
@@ -8,6 +8,11 @@ import { cn } from "../../lib/utils";
 interface StageGroupViewProps {
   /** Original stages shown inside the group (names are kept as-is, e.g. "Stage 2: Data Processing 1") */
   subStages: StageData[];
+  /** Exception tab only: this sub-stage fails on its last step (Retrieving Output) and
+   *  processing stops there (no next sub-stage is processed). */
+  failure?: { stagePurpose: string; message: string };
+  /** Called once when the simulated failure happens */
+  onFailed?: () => void;
 }
 
 type TabKey = "input" | "rules" | "output";
@@ -187,7 +192,22 @@ const RulesPanel: React.FC<{ groups: { label: string; rules: string[] }[] }> = (
 };
 
 /** Inline view shown inside the expanded grouped stage (Logistics Stage 2) */
-export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => {
+export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages, failure, onFailed }) => {
+  // Exception tab: sub-stage that fails and the step it fails on
+  const failStage = failure
+    ? (subStages.find((s) => s.purpose === failure.stagePurpose) ?? subStages[0])
+    : undefined;
+  const failStageId = failStage?.id;
+  const failTab: TabKey | undefined = failStage ? runSteps(failStage).slice(-1)[0] : undefined;
+  // Sub-stages after the failing one are never processed (blocked)
+  const failIdx = failStage ? subStages.findIndex((s) => s.id === failStageId) : -1;
+  const isBlocked = (s: StageData) =>
+    !!failure && subStages.findIndex((x) => x.id === s.id) > failIdx;
+  // Progress (0-100) of the failing step when it stopped; null = not failed (yet)
+  const [failedPct, setFailedPct] = useState<number | null>(null);
+  const hasFailed = failedPct !== null;
+
+  // Exception tab: earlier sub-stages run normally first, then the failing one
   const [selectedId, setSelectedId] = useState<number | null>(subStages[0]?.id ?? null);
   const selected = subStages.find((s) => s.id === selectedId) ?? subStages[0];
   const tabs = selected ? availableTabs(selected) : [];
@@ -217,6 +237,16 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
   // Advance the step slowly (fast at first, slower near the end), then move to the next step
   useEffect(() => {
     if (!running) return;
+    // Exception tab: stop on the failing step - no output, no next sub-stage
+    if (failure && running.stageId === failStageId && running.tab === failTab && running.pct >= 70) {
+      const t = setTimeout(() => {
+        setFailedPct(running.pct);
+        setRunning(null);
+        setAuto(false);
+        onFailed?.();
+      }, 300);
+      return () => clearTimeout(t);
+    }
     if (running.pct >= 100) {
       const t = setTimeout(() => {
         const { stageId, tab } = running;
@@ -231,7 +261,8 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
           return;
         }
         setRunning(null);
-        if (!auto) return;
+        // Exception tab: keep going up to the failing sub-stage even after a manual click
+        if (!auto && !failure) return;
         // Sub-stage finished: move on to the next sub-stage that is not complete yet
         const nextStage = subStages.find((s) => runSteps(s).some((x) => !doneMap[s.id]?.includes(x)));
         if (nextStage) {
@@ -259,6 +290,10 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
     const total = runSteps(s).length || 1;
     const doneN = done[s.id]?.length ?? 0;
     const run = running?.stageId === s.id ? running : null;
+    if (hasFailed && s.id === failStageId) {
+      const pct = Math.min(100, 20 + ((doneN + (failedPct ?? 0) / 100) / total) * 80);
+      return { pct, complete: false, failed: true, status: "Failed" };
+    }
     const frac = (doneN + (run ? run.pct / 100 : 0)) / total;
     const pct = doneN >= total ? 100 : run || doneN ? Math.min(100, 20 + frac * 80) : 0;
     const complete = doneN >= total;
@@ -271,11 +306,19 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
         : doneN === 0
           ? "Not started"
           : `${doneN} of ${total} steps done`;
-    return { pct, complete, status };
+    return { pct, complete, failed: false, status };
   };
 
   // Selecting a stage always opens its first tab (Input when the stage has inputs)
   const selectStage = (s: StageData) => {
+    // Exception tab: only the failing sub-stage runs; the next ones are not processed
+    if (isBlocked(s)) return;
+    // Failed sub-stage is not re-run
+    if (hasFailed && s.id === failStageId) {
+      setSelectedId(s.id);
+      setActiveTab(failTab ?? "input");
+      return;
+    }
     setSelectedId(s.id);
     setActiveTab(availableTabs(s)[0] ?? "input");
     setFollow(true);
@@ -293,6 +336,7 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
   const outCount = outputTables(selected).length;
   // Unique rules (the same rule set can be attached to several files)
   const rulesCount = new Set(ruleGroups(selected).flatMap((g) => g.rules)).size;
+  const isFailedStep = (t: TabKey) => hasFailed && selected.id === failStageId && t === failTab;
 
   return (
         <div className="mt-2 flex border border-gray-200 rounded-lg overflow-hidden">
@@ -309,6 +353,7 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
                     className={cn(
                       "rounded-lg p-3 cursor-pointer transition-all bg-white border",
                       isSel ? "border-brand shadow-sm" : "border-gray-200 hover:border-gray-300",
+                      isBlocked(s) && "cursor-not-allowed opacity-60",
                     )}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -331,17 +376,25 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
                         <div className="mt-2">
                           <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
                             <div
-                              className={cn("h-full rounded-full transition-all duration-100", p.complete ? "bg-green-500" : "bg-brand")}
+                              className={cn(
+                                "h-full rounded-full transition-all duration-100",
+                                p.failed ? "bg-failed" : p.complete ? "bg-green-500" : "bg-brand",
+                              )}
                               style={{ width: `${p.pct}%` }}
                             />
                           </div>
                           <p
                             className={cn(
                               "flex items-center gap-1 text-[10px] mt-1",
-                              p.complete ? "text-green-600 font-semibold" : "text-gray-500",
+                              p.failed
+                                ? "text-failed font-semibold"
+                                : p.complete
+                                  ? "text-green-600 font-semibold"
+                                  : "text-gray-500",
                             )}
                           >
                             {p.complete && <CheckCircle2 size={11} />}
+                            {p.failed && <XCircle size={11} />}
                             {p.status}
                             <span className="ml-auto">{Math.round(p.pct)}%</span>
                           </p>
@@ -390,7 +443,8 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
               {tabs.map((t) => {
                 const isDone = !!done[selected.id]?.includes(t);
                 const isRunning = running?.stageId === selected.id && running.tab === t;
-                const Icon = isRunning ? Loader2 : isDone ? CheckCircle2 : TAB_ICONS[t];
+                const isFailed = isFailedStep(t);
+                const Icon = isRunning ? Loader2 : isFailed ? XCircle : isDone ? CheckCircle2 : TAB_ICONS[t];
                 return (
                   <button
                     key={t}
@@ -405,7 +459,11 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
                   >
                     <Icon
                       size={14}
-                      className={cn(isRunning && "animate-spin", isDone && !isRunning && "text-green-600")}
+                      className={cn(
+                        isRunning && "animate-spin",
+                        isDone && !isRunning && "text-green-600",
+                        isFailed && "text-failed",
+                      )}
                     />
                     {TAB_LABELS[t]}
                   </button>
@@ -415,7 +473,15 @@ export const StageGroupView: React.FC<StageGroupViewProps> = ({ subStages }) => 
             )}
 
             {/* Step not finished yet: simple loading placeholder (progress is shown on the card) */}
-            {!isEmail && currentTab && !done[selected.id]?.includes(currentTab) && (
+            {/* Exception tab: failing step shows the failure message in a red box */}
+            {!isEmail && currentTab && isFailedStep(currentTab) && (
+              <div className="flex items-start gap-2 px-4 py-3 rounded-lg border border-failed bg-failed/10 text-[13px] text-failed">
+                <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+                <p className="font-medium">{failure?.message}</p>
+              </div>
+            )}
+
+            {!isEmail && currentTab && !isFailedStep(currentTab) && !done[selected.id]?.includes(currentTab) && (
               <LoadingPanel
                 tab={currentTab}
                 waiting={!(running?.stageId === selected.id && running.tab === currentTab)}

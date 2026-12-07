@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams, useNavigate, useLocation } from "react-router-dom";
 import {
   getJournalEntryById,
   ENTRY_PATH_MAP,
@@ -104,6 +104,30 @@ export const JournalEntryDetail: React.FC = () => {
   const navigate = useNavigate();
   const { entries, updateEntryStatus } = useJournalEntries();
   const uploadedEntry = entries.find((item) => item.id === id);
+  // Opened from the Exception tab -> separate exception state: always Failed,
+  // and nothing done here changes the Journal Entry list status.
+  const location = useLocation();
+  const navState = location.state as { from?: string; failureReason?: string } | null;
+  const isExceptionView = navState?.from === "/exception";
+  // Exception tab: one Stage 2 sub-process fails on Retrieving Output and processing stops
+  // (Stage 2 red, Stage 3 not processed). Logistics: "Pull transactional/aggregated data";
+  // Warehouse: "Process SAP data and build plant summaries".
+  const isExceptionFlow =
+    isExceptionView && !!uploadedEntry && !ENTRY_PATH_MAP[uploadedEntry.id];
+  const exceptionFailure =
+    uploadedEntry?.lob === "Warehouse"
+      ? {
+          stagePurpose: "Process SAP data and build plant summaries",
+          message:
+            "Data Processing stopped. SAP invoice 5064253910 for C600 (106,399.50) has the header text \"Standard invoice\" with no week number, so it can't be matched to a week. Week 42 shows as not invoiced (GR = 0) and would be accrued again, which would double-count 106,399.50.",
+        }
+      : {
+          stagePurpose: "Pull transactional/aggregated data",
+          message:
+            "Data Processing stopped. SAP cost centre 1074133799 has no Final Plant in Masterdata, so its SAP invoiced amount of 3,382.89 can't be assigned to a plant in Summary for Reaccrual.",
+        };
+  const [exceptionStage2Started, setExceptionStage2Started] = useState(false);
+  const [exceptionStage2Failed, setExceptionStage2Failed] = useState(false);
   const entry = uploadedEntry ?? (id ? getJournalEntryById(id) : undefined);
   const usesStaticTemplate = !!uploadedEntry && !ENTRY_PATH_MAP[uploadedEntry.id];
   const initialStages =
@@ -196,7 +220,8 @@ export const JournalEntryDetail: React.FC = () => {
   // Static step-through flow: progress starts at 20% and each clicked stage turns green
   const STATIC_BASE_PROGRESS = 20;
   // Entry already finished in this session (list shows Completed) -> reopen with all stages done
-  const staticAlreadyCompleted = usesStaticTemplate && uploadedEntry?.status === "completed";
+  const staticAlreadyCompleted =
+    usesStaticTemplate && !isExceptionView && uploadedEntry?.status === "completed";
   const [staticDoneCount, setStaticDoneCount] = useState(
     staticAlreadyCompleted ? stages.length : 0,
   );
@@ -227,8 +252,8 @@ export const JournalEntryDetail: React.FC = () => {
 
   useEffect(() => {
     // Static flow: list status is driven by staticAllDone (below), not by entryStatus
-    if (id && !usesStaticTemplate) updateEntryStatus(id, entryStatus);
-  }, [id, entryStatus, updateEntryStatus, usesStaticTemplate]);
+    if (id && !usesStaticTemplate && !isExceptionView) updateEntryStatus(id, entryStatus);
+  }, [id, entryStatus, updateEntryStatus, usesStaticTemplate, isExceptionView]);
 
   const handleToggleExpand = useCallback((stageId: number) => {
     setExpandedStageId((prev) => (prev === stageId ? null : stageId));
@@ -411,6 +436,16 @@ export const JournalEntryDetail: React.FC = () => {
   const handleStaticStageClick = useCallback(
     (stageId: number) => {
       const idx = stages.findIndex((s) => s.id === stageId);
+      // Exception tab (Logistics): grouped Stage 2 runs but is never marked completed
+      if (isExceptionFlow && stages[idx]?.subStages?.length && idx === staticDoneCount) {
+        if (exceptionStage2Started) {
+          setExpandedStageId((prev) => (prev === stageId ? null : stageId));
+        } else {
+          setExceptionStage2Started(true);
+          setExpandedStageId(stageId);
+        }
+        return;
+      }
       if (idx === -1 || idx !== staticDoneCount) return;
       const done = idx + 1;
       setStaticDoneCount(done);
@@ -422,7 +457,7 @@ export const JournalEntryDetail: React.FC = () => {
       );
       setExpandedStageId(stageId);
     },
-    [stages, staticDoneCount],
+    [stages, staticDoneCount, isExceptionFlow, exceptionStage2Started],
   );
 
   const displayStages: StageData[] = usesStaticTemplate
@@ -432,7 +467,9 @@ export const JournalEntryDetail: React.FC = () => {
           i < staticDoneCount
             ? "completed"
             : i === staticDoneCount
-              ? "in_progress"
+              ? isExceptionFlow && exceptionStage2Failed && s.subStages?.length
+                ? "failed"
+                : "in_progress"
               : "pending",
       }))
     : stages;
@@ -442,10 +479,11 @@ export const JournalEntryDetail: React.FC = () => {
   // Static flow finished -> mark this journal ID Completed in the Journal Entry list too.
   // (On a browser refresh the context resets uploaded SOP entries back to Pending.)
   useEffect(() => {
+    if (isExceptionView) return; // exception state is separate from the Journal Entry list
     if (staticAllDone && uploadedEntry && uploadedEntry.status !== "completed") {
       updateEntryStatus(uploadedEntry.id, "completed");
     }
-  }, [staticAllDone, uploadedEntry, updateEntryStatus]);
+  }, [staticAllDone, uploadedEntry, updateEntryStatus, isExceptionView]);
 
   if (!entry) {
     return (
@@ -465,13 +503,19 @@ export const JournalEntryDetail: React.FC = () => {
     );
   }
 
-  const isHistorical = entryStatus === "completed" || entryStatus === "failed";
+  // Status shown on this page (Exception view always shows Failed)
+  const displayStatus: JEStatus = isExceptionView
+    ? "failed"
+    : staticAllDone
+      ? "completed"
+      : entryStatus;
+  const isHistorical = displayStatus === "completed" || displayStatus === "failed";
 
   return (
     <div className="flex flex-col h-full relative">
       {isProcessing && <ProcessingOverlay />}
       {/* Static flow: once the last stage is clicked, the header badge turns Pending -> Completed */}
-      <JEHeader entry={{ ...entry, status: staticAllDone ? "completed" : entryStatus }} />
+      <JEHeader entry={{ ...entry, status: displayStatus }} />
       <div className="flex-1 overflow-y-auto px-6 pt-0 py-5 bg-[var(--dgem-gray-100)]">
         <div className="bg-white rounded-lg shadow-sm p-6 border border-[var(--dgem-light-grayish-blue)]">
           {" "}
@@ -483,7 +527,7 @@ export const JournalEntryDetail: React.FC = () => {
             {/* Static flow: after the last stage is clicked the bar is green and shows "Completed" */}
             <ProgressBar
               progress={progress}
-              status={staticAllDone ? "completed" : entryStatus}
+              status={displayStatus}
               showCancel={!isHistorical}
             />
           </div>
@@ -506,7 +550,12 @@ export const JournalEntryDetail: React.FC = () => {
                 .slice(0, idx)
                 .every((s) => s.status === "completed");
               const isNextStaticStage =
-                usesStaticTemplate && idx === staticDoneCount;
+                usesStaticTemplate &&
+                idx === staticDoneCount &&
+                !(isExceptionFlow && exceptionStage2Started && stage.subStages?.length);
+              // Exception tab (Logistics): grouped Stage 2 is shown while it runs / after it fails
+              const showExceptionGroup =
+                isExceptionFlow && exceptionStage2Started && idx === staticDoneCount;
 
               // Grouped stage (Logistics Stage 2): clicking expands the pipeline view inline
               if (stage.subStages?.length) {
@@ -516,10 +565,20 @@ export const JournalEntryDetail: React.FC = () => {
                     stage={stage}
                     isExpanded={expandedStageId === stage.id}
                     onToggleExpand={handleToggleExpand}
-                    onStageClick={isNextStaticStage ? handleStaticStageClick : undefined}
+                    onStageClick={
+                      isNextStaticStage || (showExceptionGroup && !exceptionStage2Failed)
+                        ? handleStaticStageClick
+                        : undefined
+                    }
                     forceClickable={isNextStaticStage}
                   >
-                    {stage.status === "completed" ? (
+                    {showExceptionGroup ? (
+                      <StageGroupView
+                        subStages={stage.subStages}
+                        failure={exceptionFailure}
+                        onFailed={() => setExceptionStage2Failed(true)}
+                      />
+                    ) : stage.status === "completed" ? (
                       <StageGroupView subStages={stage.subStages} />
                     ) : null}
                   </StageCard>
@@ -575,11 +634,13 @@ export const JournalEntryDetail: React.FC = () => {
                 : entry.aiProcessingLog
             }
             status={
-              usesStaticTemplate
-                ? staticAllDone
-                  ? "completed"
-                  : "pending"
-                : entryStatus
+              isExceptionView
+                ? "failed"
+                : usesStaticTemplate
+                  ? staticAllDone
+                    ? "completed"
+                    : "pending"
+                  : entryStatus
             }
           />
         </div>
